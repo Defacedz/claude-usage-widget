@@ -141,8 +141,12 @@ Trois sources, essayées dans cet ordre :
    outil n'est jamais écrasée — c'est le seul cas où le flux reste inactif.
    Claude Code affiche ce que la commande imprime : le widget imprime donc le
    résumé de conso, et le terminal gagne une ligne d'état. Les chiffres
-   déposés sont ignorés au-delà de 10 minutes — Claude Code fermé, le widget
-   rebascule sur la source 2.
+   sont ignorés dès que le dernier échange de la session avec Claude date de
+   plus de 10 minutes, et une session n'écrase jamais les chiffres d'une autre
+   plus récente : un terminal oublié pendant des jours ne peut plus faire passer
+   d'anciens chiffres pour des nouveaux. Le widget rebascule alors sur la
+   source 2. Un clic sur *Actualiser* interroge toujours la source 2 d'abord,
+   sauf si Anthropic la bloque.
 
 2. **Le point d'accès d'usage** (`/api/oauth/usage`), interrogé au plus toutes
    les 10 minutes — il impose un budget quotidien par compte, et une cadence

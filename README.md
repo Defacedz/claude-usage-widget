@@ -133,9 +133,12 @@ Three sources, tried in this order:
    `settings.json.widget.bak`, and a statusline configured by another tool is
    never overwritten — that case is the only one where the feed stays off.
    Claude Code renders whatever the command prints, so the widget prints the
-   usage summary and your terminal gains a status line. The parked numbers
-   are ignored once older than 10 minutes — when Claude Code is closed, the
-   widget falls back to source 2.
+   usage summary and your terminal gains a status line. The numbers
+   are ignored once the session's last exchange with Claude is more than 10
+   minutes old, and a session never overwrites the numbers of a more recent
+   one: a terminal left open for days cannot pass off old figures as new. The
+   widget then falls back to source 2. Clicking *Refresh* always asks source 2
+   first, unless Anthropic is rate-limiting it.
 
 2. **The usage endpoint** (`/api/oauth/usage`), polled at most every 10
    minutes — it carries a daily budget per account, and five-minute polling

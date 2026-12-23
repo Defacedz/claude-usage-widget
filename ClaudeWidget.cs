@@ -481,7 +481,7 @@ namespace ClaudeWidgetApp
     {
         // Bump this when publishing: the update check compares it against the
         // same line in the repository's ClaudeWidget.cs.
-        public const string Version = "2026.10.01";
+        public const string Version = "2026.12.23";
         const string SourceUrl = "https://raw.githubusercontent.com/Defacedz/claude-usage-widget/main/ClaudeWidget.cs";
         public const string ArchiveUrl = "https://github.com/Defacedz/claude-usage-widget/archive/refs/heads/main.zip";
 
@@ -1088,6 +1088,7 @@ namespace ClaudeWidgetApp
     {
         [DataMember] public SlRateLimits rate_limits;
         [DataMember] public SlModel model;
+        [DataMember] public string transcript_path;
     }
 
     public static class Feed
@@ -1103,8 +1104,9 @@ namespace ClaudeWidgetApp
         static string FeedPath { get { return System.IO.Path.Combine(Dir, "feed.json"); } }
 
         // Data older than this is ignored: Claude Code is closed or idle, and
-        // the API poll takes over again.
-        const int FreshMinutes = 10;
+        // the API poll takes over again. The age is that of the numbers, not
+        // of the push: Park() dates the file with the last exchange.
+        public const int FreshMinutes = 10;
 
         public enum State { Off, Ours, Foreign }
 
@@ -1299,11 +1301,102 @@ namespace ClaudeWidgetApp
                 DateTime w = File.GetLastWriteTime(FeedPath);
                 if ((DateTime.Now - w).TotalMinutes > FreshMinutes) return null;
                 var u = Json.Read<Usage>(File.ReadAllText(FeedPath));
-                if (u == null || (u.five_hour == null && u.seven_day == null)) return null;
+                // Claude Code drops a window once its reset time has passed,
+                // so a missing or expired one marks numbers from before a
+                // reset. Half a picture is no picture: ask the API instead.
+                if (u == null || !Current(u.five_hour) || !Current(u.seven_day)) return null;
                 stamp = w;
                 return u;
             }
             catch { return null; }
+        }
+
+        static bool Current(Limit l)
+        {
+            if (l == null || !l.utilization.HasValue) return false;
+            DateTimeOffset reset;
+            return !DateTimeOffset.TryParse(l.resets_at, CultureInfo.InvariantCulture,
+                                            DateTimeStyles.None, out reset)
+                || reset > DateTimeOffset.UtcNow;
+        }
+
+        // When did this session last talk to Claude? The pushed blob does not
+        // say, and that is a trap: a terminal left open re-runs its statusline
+        // on its own (a reset passing, the prompt cache expiring...) and pushes
+        // the numbers of its LAST exchange as if they were new. One forgotten
+        // for two days overwrote the real figures every hour - 55 % on screen,
+        // 1 % in reality (2026-12-23). The transcript has the answer: the
+        // timestamp of Claude's last answer. User lines do not count (typing
+        // a local command writes one too), nor do "<synthetic>" answers, which
+        // Claude Code writes itself when a request fails.
+        // Null when it cannot be told; the caller then ignores the push and
+        // the API stays in charge.
+        public static DateTime? LastExchangeUtc(string transcript)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(transcript) || !File.Exists(transcript)) return null;
+                using (var f = new FileStream(transcript, FileMode.Open, FileAccess.Read,
+                                              FileShare.ReadWrite | FileShare.Delete))
+                {
+                    // The end of the file is enough, unless one line is huge
+                    // (a pasted image): then look further back.
+                    foreach (int tail in new[] { 256 * 1024, 16 * 1024 * 1024 })
+                    {
+                        long from = Math.Max(0, f.Length - tail);
+                        f.Seek(from, SeekOrigin.Begin);
+                        var buffer = new byte[(int)(f.Length - from)];
+                        int got = 0, n;
+                        while (got < buffer.Length &&
+                               (n = f.Read(buffer, got, buffer.Length - got)) > 0) got += n;
+                        string[] lines = Encoding.UTF8.GetString(buffer, 0, got).Split('\n');
+                        // The first line is cut unless we started at byte 0.
+                        for (int i = lines.Length - 1; i >= (from == 0 ? 0 : 1); i--)
+                        {
+                            if (!RxAnswer.IsMatch(lines[i]) || RxSynthetic.IsMatch(lines[i])) continue;
+                            Match m = RxStamp.Match(lines[i]);
+                            DateTimeOffset when;
+                            if (m.Success && DateTimeOffset.TryParse(m.Groups[1].Value,
+                                    CultureInfo.InvariantCulture, DateTimeStyles.None, out when))
+                                return when.UtcDateTime;
+                        }
+                        if (from == 0) break;
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        // Quoted text inside a message has its quotes escaped, so these only
+        // match real fields of the line.
+        static readonly Regex RxAnswer = new Regex("\"type\":\\s*\"assistant\"");
+        static readonly Regex RxSynthetic = new Regex("\"model\":\\s*\"<synthetic>\"");
+        static readonly Regex RxStamp = new Regex("\"timestamp\":\\s*\"([^\"\\\\]+)\"");
+
+        // Park numbers in the feed file, dated with the exchange they come
+        // from. The most recent exchange wins: a sleeping terminal can neither
+        // pass for a live one nor overwrite what a live one just wrote.
+        public static bool Park(Usage u, DateTime exchangeUtc, string path)
+        {
+            if (exchangeUtc > DateTime.UtcNow) exchangeUtc = DateTime.UtcNow;
+            if ((DateTime.UtcNow - exchangeUtc).TotalMinutes > FreshMinutes) return false;
+            if (File.Exists(path) && File.GetLastWriteTimeUtc(path) > exchangeUtc) return false;
+
+            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
+            string tmp = path + ".tmp";
+            string old = path + ".old";
+            File.WriteAllText(tmp, Json.Write(u), new UTF8Encoding(false));
+            // Dated before the swap, so the widget never sees a wrong age.
+            File.SetLastWriteTimeUtc(tmp, exchangeUtc);
+            if (File.Exists(path))
+            {
+                try { File.Replace(tmp, path, old); try { File.Delete(old); } catch { } }
+                catch { File.Copy(tmp, path, true); try { File.Delete(tmp); } catch { } }
+            }
+            else File.Move(tmp, path);
+            File.SetLastWriteTimeUtc(path, exchangeUtc);
+            return true;
         }
 
         static Limit Convert(SlLimit s)
@@ -1341,16 +1434,8 @@ namespace ClaudeWidgetApp
             {
                 try
                 {
-                    Directory.CreateDirectory(Dir);
-                    string tmp = FeedPath + ".tmp";
-                    string old = FeedPath + ".old";
-                    File.WriteAllText(tmp, Json.Write(u), new UTF8Encoding(false));
-                    if (File.Exists(FeedPath))
-                    {
-                        try { File.Replace(tmp, FeedPath, old); try { File.Delete(old); } catch { } }
-                        catch { File.Copy(tmp, FeedPath, true); try { File.Delete(tmp); } catch { } }
-                    }
-                    else File.Move(tmp, FeedPath);
+                    DateTime? exchange = LastExchangeUtc(blob.transcript_path);
+                    if (exchange.HasValue) Park(u, exchange.Value, FeedPath);
                 }
                 catch { }
             }
@@ -1883,6 +1968,12 @@ namespace ClaudeWidgetApp
             _root.ToolTip = msg;
         }
 
+        static string PctLog(Limit l)
+        {
+            return l == null || !l.utilization.HasValue
+                ? "-" : l.utilization.Value.ToString("0", CultureInfo.InvariantCulture) + "%";
+        }
+
         void AddPart(string shortLabel, string fullLabel, Limit d, List<string> tips)
         {
             if (d == null || !d.utilization.HasValue) return;
@@ -2031,16 +2122,28 @@ namespace ClaudeWidgetApp
                 bool fallbackOn = _cfg.MessageFallback != false;
                 DateTime feedTs;
 
-                u = Feed.TryRead(out feedTs);
-                if (u != null) viaFeed = true;
                 // A forced refresh (menu click) jumps the backoff queue - but
                 // NEVER while the server is throttling this IP. Clicking
                 // Refresh under a 429 is what keeps the throttle alive, so
                 // the click is honoured by showing the countdown instead of
                 // by sending a request. Outside a throttle, a forced call
                 // still stays 30s away from the previous one.
-                else if ((force && _lastErrCode != 429 && (DateTime.Now - _lastApiCall).TotalSeconds >= 30) ||
-                         (DateTime.Now >= _nextApiAt))
+                bool jumpQueue = force && _lastErrCode != 429 &&
+                                 (DateTime.Now - _lastApiCall).TotalSeconds >= 30;
+
+                // Someone clicking Refresh doubts what is on screen: ask
+                // Anthropic, not the local feed that may be what is wrong.
+                bool askFirst = jumpQueue && DateTime.Now >= _usageBlockedUntil;
+
+                u = Feed.TryRead(out feedTs);
+                Usage feedCopy = u;
+                // The most recent answer wins between sources too: once
+                // Anthropic has answered, a feed from before that answer must
+                // not take the screen back on the next tick.
+                bool feedOutdated = _last != null && _lastErr == null && !_viaFeed && feedTs <= _lastTs;
+                if (askFirst || feedOutdated) u = null;
+                if (u != null) viaFeed = true;
+                else if (jumpQueue || DateTime.Now >= _nextApiAt)
                 {
                     _lastApiCall = DateTime.Now;
                     // The usage endpoint is never asked while it has told us
@@ -2074,6 +2177,10 @@ namespace ClaudeWidgetApp
                         try { u = Api.GetUsageViaMessage(); viaMessage = true; }
                         catch (Exception e) { Api.Log("message fallback failed: " + e.Message); }
                     }
+
+                    // The click could not reach Anthropic, but a fresh feed
+                    // was there all along: use it rather than show an error.
+                    if (u == null && feedCopy != null) { u = feedCopy; viaFeed = true; }
                 }
                 else { _refreshBusy = false; return; }   // between API slots, nothing to do
 
@@ -2103,14 +2210,19 @@ namespace ClaudeWidgetApp
                     {
                         if (_lastErr != null) Api.Log("refresh recovered");
                         string source = viaFeed ? "local feed" : (viaMessage ? "message fallback" : "API");
+                        // With the numbers: "source: local feed" alone could
+                        // not tell a right figure from a stale one.
                         if (viaFeed != _viaFeed || viaMessage != _viaMessage)
-                            Api.Log("usage source: " + source);
+                            Api.Log("usage source: " + source + " (5h " + PctLog(u.five_hour) +
+                                    ", 7d " + PctLog(u.seven_day) + ")");
                         _viaFeed = viaFeed;
                         _viaMessage = viaMessage;
                         _last = u;
                         _lastTs = viaFeed ? feedTs : DateTime.Now;
                         _lastErr = null; _lastErrCode = 0;
-                        if (!viaMessage)
+                        // Only an answer from the endpoint itself proves that
+                        // its block is over - not the feed, not a message.
+                        if (!viaMessage && !viaFeed)
                         {
                             _apiStrikes = 0;
                             _usageBlockedUntil = DateTime.MinValue;
@@ -2121,6 +2233,17 @@ namespace ClaudeWidgetApp
                         // five-minute polls, 2026-09-28). 144 calls a day
                         // sits well under it; 288 sat right on the line.
                         _nextApiAt = DateTime.Now + TimeSpan.FromMinutes(10);
+                        if (viaFeed)
+                        {
+                            // Hand over to the API the minute the feed goes
+                            // stale - counting from now kept old numbers up
+                            // for another ten minutes - while still leaving
+                            // ten minutes between two API calls.
+                            DateTime feedEnds = feedTs + TimeSpan.FromMinutes(Feed.FreshMinutes);
+                            DateTime apiSlot = _lastApiCall == DateTime.MinValue
+                                ? feedEnds : _lastApiCall + TimeSpan.FromMinutes(10);
+                            _nextApiAt = feedEnds > apiSlot ? feedEnds : apiSlot;
+                        }
                     }
                     else
                     {
